@@ -112,6 +112,14 @@ where
     #[clap(long = "sqlite")]
     sqlite_statements: Vec<String>,
 
+    /// Local registry for AI models
+    #[clap(long = "models", hide = true)]
+    models: PathBuf,
+
+    /// Whether to use hardware acceleration when available for AI inferencing
+    #[clap(long = "use-gpu", hide = true)]
+    use_gpu: bool,
+
     #[clap(long = "help-args-only", hide = true)]
     pub help_args_only: bool,
 }
@@ -140,8 +148,12 @@ where
         let working_dir = std::env::var(SPIN_WORKING_DIR).context(SPIN_WORKING_DIR)?;
         let locked_url = std::env::var(SPIN_LOCKED_URL).context(SPIN_LOCKED_URL)?;
 
-        let init_data =
-            crate::HostComponentInitData::new(&*self.key_values, &*self.sqlite_statements);
+        let init_data = crate::HostComponentInitData::new(
+            &*self.key_values,
+            &*self.sqlite_statements,
+            self.models.clone(),
+            self.use_gpu,
+        );
 
         let loader = TriggerLoader::new(working_dir, self.allow_transient_write);
         let executor = self.build_executor(loader, locked_url, init_data).await?;

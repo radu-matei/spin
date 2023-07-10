@@ -38,7 +38,7 @@ spin-key-value = { path = "crates/key-value" }
 spin-key-value-sqlite = { path = "crates/key-value-sqlite" }
 path-absolutize = "3.0.11"
 rand = "0.8"
-regex = "1.5.5"
+regex = { workspace = true }
 reqwest = { version = "0.11", features = ["stream"] }
 rpassword = "7.0"
 semver = "1.0"
@@ -101,11 +101,7 @@ outbound-pg-tests = []
 outbound-mysql-tests = []
 
 [workspace]
-members = [
-  "crates/*",
-  "sdk/rust",
-  "sdk/rust/macro",
-]
+members = ["crates/*", "sdk/rust", "sdk/rust/macro"]
 
 [workspace.dependencies]
 tracing = { version = "0.1", features = ["log"] }
@@ -113,6 +109,7 @@ wasmtime-wasi = { version = "10.0.1", features = ["tokio"] }
 wasi-common-preview1 = { package = "wasi-common", version = "10.0.1" }
 wasmtime = { version = "10.0.1", features = ["component-model"] }
 spin-componentize = { git = "https://github.com/fermyon/spin-componentize", rev = "3653d24ee95b4efcc39de52b5c988b435f87712a" }
+regex = "^1.0"
 
 [workspace.dependencies.bindle]
 git = "https://github.com/fermyon/bindle"

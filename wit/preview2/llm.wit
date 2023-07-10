@@ -1,0 +1,66 @@
+// A WASI interface dedicated to performing inferencing for Large Language Models.
+interface llm {
+	// Architecture of the Large Language Model
+	variant arch {
+		bloom,
+		gpt2,
+		gptj,
+		gptneox,
+		llama,
+		mpt
+	}
+
+	/// Representation for a Large Language Model.
+	record model {
+		arch: arch,
+		name: string,
+		format: format
+	}
+
+	/// Format the for the model.
+	enum format {
+		/// GGML model format (quantized, implemented by the GGML and llama.cpp
+		/// suite of tools that use quantized model weights.
+		/// This model format is in the process of being standardized, and
+		/// the implementation is built with a GGML model format compatible with
+		/// llama.cpp as of bbca06e26949686d61a5126332680ba3cccf235c.
+		///
+		/// This is currently the only supported model.
+		ggml-bbca,
+
+		/// The GGUF unified model format.
+		/// When https://github.com/ggerganov/ggml/pull/302 is adopted,
+		/// this will be the default model format supported. 
+		/// Currently not implemented.
+		gguf,
+	}
+
+	// The set of errors which may be raised by functions in this interface
+	variant error {
+		model-not-found,
+		runtime-error(string),
+		invalid-input(string)
+	}
+
+	// An inferencing session
+	type session = u32
+	
+	// A single prompt for an ongoing session
+	type prompt = string
+
+	// An inferencing result
+	// TODO: this could be a stream
+	type inferencing-result = string
+
+	// Return the list of models available for this component at runtime
+	// list-models: func() -> result<list<model>, error>
+
+	// // Create a new session using a named model
+	create-session: func(m: model) -> result<session, error>
+
+	// // Run an inferencing operation given a current session
+	run-inference: func(s: session, p: prompt) -> result<inferencing-result, error>
+
+	// // One-shot inferencing operation
+	run: func(m: model, p: prompt) -> result<inferencing-result, error>
+}
