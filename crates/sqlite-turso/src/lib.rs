@@ -29,6 +29,7 @@ use spin_factor_sqlite::{Connection, ConnectionCreator, QueryAsyncResult};
 use spin_world::spin::sqlite3_1_0::sqlite as v3;
 use spin_world::spin::sqlite3_1_0::sqlite::{self, RowResult};
 use tokio::sync::{Mutex, OnceCell};
+use tracing::Instrument as _;
 
 // -----------------------------------------------------------------------------
 // Remote provisioning
@@ -393,6 +394,11 @@ pub struct TursoConnectionCreator {
     /// Background sync interval. `None` disables periodic sync (sync still happens
     /// once on open and on suspend).
     sync_interval: Option<Duration>,
+    /// The runtime-config section label this creator was configured under
+    /// (`[sqlite_database.<label>]`). Names the shared (non-instance-scoped)
+    /// database, so two shared labels in one app never share a local file or a
+    /// remote database.
+    label: String,
     /// `Some("{component}/{instance}")` for an instance-scoped creator.
     instance_id: Option<String>,
     /// For an instance-scoped creator, the shared cell that the activation-time
@@ -406,22 +412,34 @@ impl TursoConnectionCreator {
         local_dir: PathBuf,
         provisioner: Arc<dyn RemoteProvisioner>,
         sync_interval: Option<Duration>,
+        label: String,
     ) -> Self {
         Self {
             local_dir,
             provisioner,
             sync_interval,
+            label,
             instance_id: None,
             warm: None,
         }
     }
 
     /// The (sanitized) database name for this creator: the instance id for an
-    /// instance-scoped creator, else `"shared"`.
+    /// instance-scoped creator, else `"shared-<label>"` — the runtime-config
+    /// label, slugged, under a stable `shared` prefix. Two shared labels (say
+    /// `snapshots` and `registry`) therefore map to distinct local files and
+    /// distinct remote databases.
     fn db_name(&self) -> String {
         match &self.instance_id {
             Some(id) => sanitize(id),
-            None => "shared".to_owned(),
+            None => {
+                let slug = label_slug(&self.label);
+                if slug.is_empty() {
+                    "shared".to_owned()
+                } else {
+                    format!("shared-{slug}")
+                }
+            }
         }
     }
 
@@ -471,21 +489,47 @@ impl ConnectionCreator for TursoConnectionCreator {
             let local_path = scoped.local_path();
             let db_name = scoped.db_name();
             let sync_interval = scoped.sync_interval;
-            handle.spawn(async move {
-                if let Err(e) = cell
-                    .get_or_try_init(|| {
-                        build_connection(provisioner, local_path, db_name, sync_interval)
-                    })
-                    .await
-                {
-                    tracing::debug!(
-                        "Turso instance database warm-up failed (will retry on first use): {e:#}"
-                    );
+            // `in_current_span`: the warm-up runs on its own task, so carry the
+            // caller's span (the stateful activation span) over explicitly —
+            // the open/provisioning spans then appear in the activating
+            // request's trace instead of as parentless roots.
+            handle.spawn(
+                async move {
+                    if let Err(e) = cell
+                        .get_or_try_init(|| {
+                            build_connection(provisioner, local_path, db_name, sync_interval)
+                        })
+                        .await
+                    {
+                        tracing::debug!(
+                            "Turso instance database warm-up failed (will retry on first use): {e:#}"
+                        );
+                    }
                 }
-            });
+                .in_current_span(),
+            );
         }
         Some(Arc::new(scoped))
     }
+}
+
+/// Slug a shared-database label the same way [`cloud_db_name`] slugs instance ids:
+/// lowercased, non-alphanumeric characters become `-`, runs of `-` collapsed,
+/// leading/trailing `-` trimmed. Keeps the label readable in file names and in the
+/// derived Cloud database name.
+fn label_slug(label: &str) -> String {
+    let slug: String = label
+        .chars()
+        .map(|c| {
+            let c = c.to_ascii_lowercase();
+            if c.is_ascii_alphanumeric() {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    collapse_dashes(&slug).trim_matches('-').to_owned()
 }
 
 /// Replace path separators and other awkward characters so an instance id is safe
@@ -559,7 +603,28 @@ impl LazyTursoConnection {
 
 /// Provision the remote (if needed) and open the per-instance synced database.
 /// Shared by the lazy first-use path and the activation-time warm-up.
+///
+/// Instrumented with a `turso-open {db}` span so the Turso engine's internal
+/// spans emitted while opening (`connect`, ...) nest under a recognizable
+/// parent in the caller's trace (the activation span, or the first request's
+/// `spin_sqlite.open`/`spin_sqlite.execute` span on the lazy path).
 async fn build_connection(
+    provisioner: Arc<dyn RemoteProvisioner>,
+    local_path: PathBuf,
+    db_name: String,
+    sync_interval: Option<Duration>,
+) -> anyhow::Result<Arc<TursoConnection>> {
+    let span = tracing::info_span!(
+        "spin_sqlite_turso.open",
+        "otel.name" = format!("turso-open {db_name}"),
+        "db.name" = %db_name,
+    );
+    build_connection_inner(provisioner, local_path, db_name, sync_interval)
+        .instrument(span)
+        .await
+}
+
+async fn build_connection_inner(
     provisioner: Arc<dyn RemoteProvisioner>,
     local_path: PathBuf,
     db_name: String,
@@ -596,9 +661,15 @@ async fn build_connection(
         .await
         .context("failed to provision remote Turso database")?;
     let bootstrap = local_absent && !target.created;
-    let conn = TursoConnection::create(local_path, target.url, target.token, sync_interval, bootstrap)
-        .await
-        .context("failed to create Turso synced database")?;
+    let conn = TursoConnection::create(
+        local_path,
+        target.url,
+        target.token,
+        sync_interval,
+        bootstrap,
+    )
+    .await
+    .context("failed to create Turso synced database")?;
     Ok(Arc::new(conn))
 }
 
@@ -615,32 +686,46 @@ fn spawn_remote_setup(
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return;
     };
-    handle.spawn(async move {
-        match provisioner.ensure(&db_name).await {
-            Ok(real) => {
-                if real.url != predicted_url {
-                    tracing::error!(
-                        "Turso predicted URL {predicted_url} != actual {}; background sync may fail",
-                        real.url
-                    );
-                }
-                // Cold local replica of a database that ALREADY existed (and may hold
-                // data): restore it. Safe because a just-opened replica has no local
-                // writes to lose; a brand-new database (created here) has nothing to
-                // pull, and a present local file takes the `local_absent == false`
-                // path. push() of an empty local is a no-op, so the remote is never
-                // clobbered before the restore lands.
-                if local_absent && !real.created {
-                    if let Err(e) = conn.restore().await {
+    // One-time control-plane work on its own task: give it a named span,
+    // parented to the caller (the `turso-open` span, and through it the
+    // activating request's trace) rather than floating as parentless spans.
+    let span = tracing::info_span!(
+        "spin_sqlite_turso.provision",
+        "otel.name" = format!("turso-provision {db_name}"),
+        "db.name" = %db_name,
+    );
+    handle.spawn(
+        async move {
+            match provisioner.ensure(&db_name).await {
+                Ok(real) => {
+                    if real.url != predicted_url {
+                        tracing::error!(
+                            "Turso predicted URL {predicted_url} != actual {}; background sync may fail",
+                            real.url
+                        );
+                    }
+                    // Cold local replica of a database that ALREADY existed (and may hold
+                    // data): restore it. Safe because a just-opened replica has no local
+                    // writes to lose; a brand-new database (created here) has nothing to
+                    // pull, and a present local file takes the `local_absent == false`
+                    // path. push() of an empty local is a no-op, so the remote is never
+                    // clobbered before the restore lands.
+                    if local_absent
+                        && !real.created
+                        && let Err(e) = conn.restore().await
+                    {
                         tracing::warn!("Turso cold-replica restore failed: {e:#}");
                     }
                 }
-            }
-            Err(e) => {
-                tracing::warn!("Turso background remote create failed (push will retry): {e:#}");
+                Err(e) => {
+                    tracing::warn!(
+                        "Turso background remote create failed (push will retry): {e:#}"
+                    );
+                }
             }
         }
-    });
+        .instrument(span),
+    );
 }
 
 #[async_trait]
@@ -700,7 +785,15 @@ impl Connection for LazyTursoConnection {
         // Only push if the database was actually opened (queried); there is
         // nothing to flush otherwise, and we don't want to connect just to sync.
         if let Some(conn) = self.inner.get() {
-            conn.push().await?;
+            // Called from the host on suspend, inside the `stateful-suspend`
+            // span — a named child makes the flush (and the engine's internal
+            // spans under it) legible in that trace.
+            let span = tracing::info_span!(
+                "spin_sqlite_turso.flush",
+                "otel.name" = format!("turso-flush {}", self.db_name),
+                "db.name" = %self.db_name,
+            );
+            conn.push().instrument(span).await?;
         }
         Ok(())
     }
@@ -760,6 +853,12 @@ impl TursoConnection {
         // pull, and pulling would revert local writes not yet pushed. The push
         // holds `gate` so it never overlaps a foreground query.
         if let Some(interval) = sync_interval {
+            // Label for the per-iteration sync span, derived from the local file
+            // name (`{db_name}.db`).
+            let db_label = local_path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| local_path.display().to_string());
             let db = Arc::downgrade(&db);
             let gate = gate.clone();
             tokio::spawn(async move {
@@ -768,10 +867,28 @@ impl TursoConnection {
                 loop {
                     ticker.tick().await;
                     let Some(db) = db.upgrade() else { break };
-                    let _guard = gate.lock().await;
-                    if let Err(e) = db.push().await {
-                        tracing::debug!("Turso background push failed: {e}");
+                    // Each iteration gets its own explicitly-ROOT span (no
+                    // request causes a periodic push), at DEBUG so the default
+                    // (INFO) trace export drops this recurring chatter — and the
+                    // Turso engine's internal `connect` spans nest under it
+                    // instead of appearing as bare root traces. One span per
+                    // iteration rather than one for the loop's lifetime: a span
+                    // is only exported when it closes, so a loop-lifetime span
+                    // would never be exported and would orphan its children.
+                    let span = tracing::debug_span!(
+                        parent: None,
+                        "spin_sqlite_turso.sync",
+                        "otel.name" = format!("turso-sync {db_label}"),
+                        "db.name" = %db_label,
+                    );
+                    async {
+                        let _guard = gate.lock().await;
+                        if let Err(e) = db.push().await {
+                            tracing::debug!("Turso background push failed: {e}");
+                        }
                     }
+                    .instrument(span)
+                    .await;
                 }
             });
         }
@@ -1021,6 +1138,84 @@ mod tests {
     fn collapse_dashes_collapses_runs() {
         assert_eq!(collapse_dashes("a--b---c"), "a-b-c");
         assert_eq!(collapse_dashes("--x--"), "-x-");
+    }
+
+    /// A provisioner that must never be reached: the naming tests below only
+    /// derive names/paths and never open or provision anything.
+    struct NullProvisioner;
+
+    #[async_trait]
+    impl RemoteProvisioner for NullProvisioner {
+        async fn ensure(&self, _db_name: &str) -> anyhow::Result<RemoteTarget> {
+            anyhow::bail!("provisioner must not be used by naming tests")
+        }
+    }
+
+    fn test_creator(label: &str) -> TursoConnectionCreator {
+        TursoConnectionCreator::new(
+            PathBuf::from("/state/turso-instance-dbs"),
+            Arc::new(NullProvisioner),
+            None,
+            label.to_owned(),
+        )
+    }
+
+    #[test]
+    fn shared_labels_get_distinct_databases() {
+        let snapshots = test_creator("snapshots");
+        let registry = test_creator("registry");
+
+        assert_eq!(snapshots.db_name(), "shared-snapshots");
+        assert_eq!(registry.db_name(), "shared-registry");
+
+        assert!(snapshots.local_path().ends_with("shared-snapshots.db"));
+        assert!(registry.local_path().ends_with("shared-registry.db"));
+        assert_ne!(snapshots.local_path(), registry.local_path());
+
+        // The Cloud name is derived from the db name, so labels stay distinct
+        // (and findable by name) in the Turso dashboard too.
+        let a = cloud_db_name("spin-", &snapshots.db_name());
+        let b = cloud_db_name("spin-", &registry.db_name());
+        assert_ne!(a, b);
+        assert!(a.starts_with("spin-shared-snapshots-"), "{a}");
+        assert!(b.starts_with("spin-shared-registry-"), "{b}");
+        assert!(is_valid_cloud_name(&a), "invalid: {a}");
+        assert!(is_valid_cloud_name(&b), "invalid: {b}");
+    }
+
+    #[test]
+    fn shared_label_is_slugged_like_cloud_names() {
+        // Uppercase and dots are normalized the same way cloud_db_name slugs ids.
+        assert_eq!(test_creator("My.Snapshots").db_name(), "shared-my-snapshots");
+        assert_eq!(test_creator("a__b..c").db_name(), "shared-a-b-c");
+        // A label with nothing usable falls back to the bare prefix.
+        assert_eq!(test_creator("...").db_name(), "shared");
+    }
+
+    #[test]
+    fn scoped_db_name_is_the_sanitized_instance_id() {
+        let mut scoped = test_creator("snapshots");
+        scoped.instance_id = Some("todo/groceries".to_owned());
+        assert_eq!(scoped.db_name(), "todo_groceries");
+        assert!(scoped.local_path().ends_with("todo_groceries.db"));
+    }
+
+    #[test]
+    fn scoped_instances_ignore_the_label() {
+        // Called outside a tokio runtime, so the activation-time warm-up is
+        // skipped and nothing touches the provisioner or the filesystem.
+        let scoped = test_creator("snapshots")
+            .scoped_to_instance("todo/groceries")
+            .expect("turso creator supports instance scoping");
+        let conn = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(scoped.create_connection("instance-db"))
+            .unwrap();
+        let summary = conn.summary().unwrap();
+        assert!(summary.contains("todo_groceries.db"), "{summary}");
+        assert!(summary.contains("remote db todo_groceries"), "{summary}");
+        assert!(!summary.contains("shared"), "{summary}");
     }
 
     #[test]

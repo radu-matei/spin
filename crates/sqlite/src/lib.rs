@@ -79,7 +79,10 @@ impl RuntimeConfigResolver {
             table.clone().try_into()?;
         let connection_creators = config
             .into_iter()
-            .map(|(k, v)| Ok((k, self.get_connection_creator(v)?)))
+            .map(|(k, v)| {
+                let creator = self.get_connection_creator(&k, v)?;
+                Ok((k, creator))
+            })
             .collect::<anyhow::Result<HashMap<_, _>>>()?;
 
         Ok(Some(spin_factor_sqlite::runtime_config::RuntimeConfig {
@@ -88,8 +91,13 @@ impl RuntimeConfigResolver {
     }
 
     /// Get a connection creator for a given runtime configuration.
+    ///
+    /// `label` is the `[sqlite_database.<label>]` section key the configuration
+    /// came from. The Turso backend uses it to name the label's shared database
+    /// (local file and remote database), so distinct labels never collide.
     pub fn get_connection_creator(
         &self,
+        label: &str,
         config: TomlRuntimeConfig,
     ) -> anyhow::Result<Arc<dyn ConnectionCreator>> {
         let database_kind = config.type_.as_str();
@@ -106,7 +114,7 @@ impl RuntimeConfigResolver {
             }
             "turso" => {
                 let config: TursoDatabase = config.config.try_into()?;
-                config.connection_creator(&self.local_database_dir)
+                config.connection_creator(label, &self.local_database_dir)
             }
             _ => anyhow::bail!("Unknown database kind: {database_kind}"),
         }
@@ -263,7 +271,11 @@ fn default_turso_local_dir() -> PathBuf {
 }
 
 impl TursoDatabase {
-    fn connection_creator(self, base_dir: &Path) -> anyhow::Result<Arc<dyn ConnectionCreator>> {
+    fn connection_creator(
+        self,
+        label: &str,
+        base_dir: &Path,
+    ) -> anyhow::Result<Arc<dyn ConnectionCreator>> {
         use spin_sqlite_turso::{
             AutoCreateProvisioner, RemoteProvisioner, TursoConnectionCreator,
             TursoPlatformProvisioner,
@@ -304,6 +316,7 @@ impl TursoDatabase {
             local_dir,
             provisioner,
             sync_interval,
+            label.to_owned(),
         )))
     }
 }

@@ -1,24 +1,25 @@
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, Result};
 use http_body_util::BodyExt;
+use spin_factor_otel::OtelFactor;
 use spin_factors::{RuntimeFactors, RuntimeFactorsInstanceState};
 use spin_factors_executor::InstanceState;
-use tokio::sync::{mpsc, oneshot, RwLock};
+use tokio::sync::{RwLock, mpsc, oneshot};
 use tracing::Instrument as _;
 use wasmtime::component::Accessor;
 use wasmtime_wasi_http::{
     p2::body::HyperIncomingBody as Body,
     p3::{
-        bindings::{http::types, ServiceIndices},
         WasiHttpCtxView,
+        bindings::{ServiceIndices, http::types},
     },
 };
 
@@ -66,9 +67,7 @@ struct HandleRequestTask<F: RuntimeFactors> {
     instance_id: Arc<str>,
 }
 
-impl<F: RuntimeFactors> wasmtime::component::AccessorTask<StoreData<F>>
-    for HandleRequestTask<F>
-{
+impl<F: RuntimeFactors> wasmtime::component::AccessorTask<StoreData<F>> for HandleRequestTask<F> {
     fn run(
         self,
         accessor: &Accessor<StoreData<F>>,
@@ -96,17 +95,38 @@ impl<F: RuntimeFactors> wasmtime::component::AccessorTask<StoreData<F>>
         // span to the outbound hop), so record the method and path here too,
         // making this span self-describing — which `(component, instance)`
         // served which operation.
-        let span = tracing::info_span!(
-            parent: &parent_span,
-            "spin_trigger_http.execute_wasm",
-            "otel.name" = format!("execute_wasm_component {component_id}"),
-            component_id = %component_id,
-            instance_id = %instance_id,
-            "http.request.method" = %request.method(),
-            "url.path" = %request.uri().path(),
+        let span = execute_wasm_span(
+            &parent_span,
+            &component_id,
+            &instance_id,
+            request.method(),
+            request.uri().path(),
         );
+        let request_span = span.clone();
 
         async move {
+            // Host-factor spans (`spin_sqlite.execute`, key-value, outbound
+            // HTTP, ...) are created on the store's event loop, detached from
+            // this instrumented future under component-model-async — so on
+            // their own they surface as separate root traces. Mirror
+            // `wasip3.rs`: record this request's span as their fallback parent
+            // (consumed by `OtelFactorState::reparent_tracing_span`) so they
+            // join the request's trace. The slot is per store, so concurrent
+            // requests to the same live instance overwrite each other
+            // (last-writer-wins): a host span may then attach to a sibling
+            // request of the same instance — still the right component and
+            // instance, and exact whenever requests are serialized (the
+            // common case for stateful instances).
+            accessor.with(|mut store| {
+                if let Some(otel) = store
+                    .data_mut()
+                    .factors_instance_state_mut()
+                    .get::<OtelFactor>()
+                {
+                    otel.set_host_parent_context_from_span(&request_span);
+                }
+            });
+
             match handle_single_request::<F>(accessor, &service, getter, request).await {
                 Ok((response, body_rx)) => {
                     if response_tx.send(Ok(response)).is_ok() {
@@ -145,9 +165,7 @@ struct ReceiverTask<F: RuntimeFactors> {
     instance_id: Arc<str>,
 }
 
-impl<F: RuntimeFactors> wasmtime::component::AccessorTask<StoreData<F>>
-    for ReceiverTask<F>
-{
+impl<F: RuntimeFactors> wasmtime::component::AccessorTask<StoreData<F>> for ReceiverTask<F> {
     fn run(
         self,
         accessor: &Accessor<StoreData<F>>,
@@ -374,7 +392,9 @@ impl<F: RuntimeFactors> StatefulInstanceManager<F> {
             Ok(()) => {
                 *handle.last_activity.lock().unwrap() = Instant::now();
                 DispatchOutcome::Handled(response_rx.await.unwrap_or_else(|_| {
-                    Err(anyhow::anyhow!("stateful instance worker dropped the request"))
+                    Err(anyhow::anyhow!(
+                        "stateful instance worker dropped the request"
+                    ))
                 }))
             }
             Err(mpsc::error::SendError(task)) => DispatchOutcome::WorkerGone(task.request),
@@ -421,11 +441,24 @@ impl<F: RuntimeFactors> StatefulInstanceManager<F> {
         let last_activity = Arc::new(std::sync::Mutex::new(Instant::now()));
         let in_flight = Arc::new(AtomicUsize::new(0));
 
+        // The request that triggered this (re)activation is the span current
+        // here, on the caller's task. The worker runs on its own task, so carry
+        // the span over explicitly and parent the activation span to it — the
+        // instantiate/restore work then shows up in the triggering request's
+        // trace.
+        let creator_span = tracing::Span::current();
+
         let manager = Arc::clone(self);
         let key = key.clone();
         tokio::spawn(async move {
-            if let Err(e) =
-                run_stateful_worker::<F>(manager.trigger_app.clone(), &key.0, &key.1, task_rx).await
+            if let Err(e) = run_stateful_worker::<F>(
+                manager.trigger_app.clone(),
+                &key.0,
+                &key.1,
+                task_rx,
+                creator_span,
+            )
+            .await
             {
                 tracing::error!(
                     component_id = key.0,
@@ -510,60 +543,89 @@ async fn run_stateful_worker<F: RuntimeFactors>(
     component_id: &str,
     instance_id: &str,
     task_rx: mpsc::Receiver<HttpTask>,
+    creator_span: tracing::Span,
 ) -> Result<()> {
-    tracing::info!(component_id, instance_id, "Starting stateful component instance");
+    // Activation (steps 1-5) runs inside its own span, parented to the request
+    // that triggered the (re)activation — so instantiate/restore work (including
+    // guest host calls, e.g. restoring state from SQLite) appears in that
+    // request's trace instead of floating as parentless spans.
+    let activation_span = activation_span(&creator_span, component_id, instance_id);
 
-    // 1. Prepare store with all host factors. Scope the key-value
-    //    "instance-store" to this (component, instance) pair so each stateful
-    //    instance sees isolated data — and two components that happen to use the
-    //    same instance id don't collide (a no-op if the app has no key-value
-    //    factor).
-    let mut builder = trigger_app.prepare(component_id)?;
-    if let Some(kv) = builder.factor_builder::<spin_factor_key_value::KeyValueFactor>() {
-        kv.set_instance_id(format!("{component_id}/{instance_id}"));
-    }
-    // Likewise scope the SQLite "instance-db" to this (component, instance): with a
-    // Turso-sync backend each instance gets its own local file + remote database.
-    if let Some(sq) = builder.factor_builder::<spin_factor_sqlite::SqliteFactor>() {
-        sq.set_instance_id(format!("{component_id}/{instance_id}"));
-    }
-    let mut store: wasmtime::Store<StoreData<F>> = builder.instantiate_store(())?.into_inner();
+    let activation = async {
+        tracing::info!(
+            component_id,
+            instance_id,
+            "Starting stateful component instance"
+        );
 
-    // 2. Instantiate the Wasm component
-    let pre = trigger_app.get_instance_pre(component_id)?;
-    let instance = pre.instantiate_async(&mut store).await?;
+        // 1. Prepare store with all host factors. Scope the key-value
+        //    "instance-store" to this (component, instance) pair so each stateful
+        //    instance sees isolated data — and two components that happen to use the
+        //    same instance id don't collide (a no-op if the app has no key-value
+        //    factor).
+        let mut builder = trigger_app.prepare(component_id)?;
+        if let Some(kv) = builder.factor_builder::<spin_factor_key_value::KeyValueFactor>() {
+            kv.set_instance_id(format!("{component_id}/{instance_id}"));
+        }
+        // Likewise scope the SQLite "instance-db" to this (component, instance): with a
+        // Turso-sync backend each instance gets its own local file + remote database.
+        if let Some(sq) = builder.factor_builder::<spin_factor_sqlite::SqliteFactor>() {
+            sq.set_instance_id(format!("{component_id}/{instance_id}"));
+        }
+        let mut store: wasmtime::Store<StoreData<F>> = builder.instantiate_store(())?.into_inner();
 
-    // 3. Look up lifecycle exports
-    let lifecycle_idx = instance
-        .get_export_index(&mut store, None, LIFECYCLE_EXPORT)
-        .with_context(|| format!("component does not export {LIFECYCLE_EXPORT}"))?;
-    let instantiate_idx = instance
-        .get_export_index(&mut store, Some(&lifecycle_idx), "instantiate")
-        .context("missing lifecycle::instantiate export")?;
-    let suspend_idx = instance
-        .get_export_index(&mut store, Some(&lifecycle_idx), "suspend")
-        .context("missing lifecycle::suspend export")?;
+        // 2. Instantiate the Wasm component
+        let pre = trigger_app.get_instance_pre(component_id)?;
+        let instance = pre.instantiate_async(&mut store).await?;
 
-    let instantiate_func =
-        instance.get_typed_func::<(&str,), ()>(&mut store, &instantiate_idx)?;
-    let suspend_func = instance.get_typed_func::<(), ()>(&mut store, &suspend_idx)?;
+        // 3. Look up lifecycle exports
+        let lifecycle_idx = instance
+            .get_export_index(&mut store, None, LIFECYCLE_EXPORT)
+            .with_context(|| format!("component does not export {LIFECYCLE_EXPORT}"))?;
+        let instantiate_idx = instance
+            .get_export_index(&mut store, Some(&lifecycle_idx), "instantiate")
+            .context("missing lifecycle::instantiate export")?;
+        let suspend_idx = instance
+            .get_export_index(&mut store, Some(&lifecycle_idx), "suspend")
+            .context("missing lifecycle::suspend export")?;
 
-    // 4. Call lifecycle::instantiate(id)
-    instantiate_func
-        .call_async(&mut store, (instance_id,))
-        .await
-        .map_err(|e| anyhow::anyhow!("lifecycle::instantiate failed: {e}"))?;
+        let instantiate_func =
+            instance.get_typed_func::<(&str,), ()>(&mut store, &instantiate_idx)?;
+        let suspend_func = instance.get_typed_func::<(), ()>(&mut store, &suspend_idx)?;
 
-    tracing::info!(component_id, instance_id, "Stateful instance activated");
+        // Host calls the guest makes during `instantiate` run on the store's
+        // event loop, detached from this instrumented future — record the
+        // activation span as their fallback parent so restore-time host work
+        // (SQLite reads etc.) nests here. Per-request handling overwrites this
+        // slot with the request's own span (see `HandleRequestTask`).
+        if let Some(otel) = store
+            .data_mut()
+            .factors_instance_state_mut()
+            .get::<OtelFactor>()
+        {
+            otel.set_host_parent_context_from_span(&tracing::Span::current());
+        }
 
-    // 5. Prepare the HTTP Service from the same instance
-    let service_indices =
-        ServiceIndices::new(pre).map_err(|e| anyhow::anyhow!("missing wasi:http/handler: {e}"))?;
-    let service = Arc::new(
-        service_indices
-            .load(&mut store, &instance)
-            .map_err(|e| anyhow::anyhow!("failed to load HTTP service: {e}"))?,
-    );
+        // 4. Call lifecycle::instantiate(id)
+        instantiate_func
+            .call_async(&mut store, (instance_id,))
+            .await
+            .map_err(|e| anyhow::anyhow!("lifecycle::instantiate failed: {e}"))?;
+
+        tracing::info!(component_id, instance_id, "Stateful instance activated");
+
+        // 5. Prepare the HTTP Service from the same instance
+        let service_indices = ServiceIndices::new(pre)
+            .map_err(|e| anyhow::anyhow!("missing wasi:http/handler: {e}"))?;
+        let service = Arc::new(
+            service_indices
+                .load(&mut store, &instance)
+                .map_err(|e| anyhow::anyhow!("failed to load HTTP service: {e}"))?,
+        );
+
+        anyhow::Ok((store, suspend_func, service))
+    };
+    let (mut store, suspend_func, service) = activation.instrument(activation_span).await?;
 
     // 6. Enter run_concurrent to handle HTTP requests concurrently.
     //
@@ -602,37 +664,106 @@ async fn run_stateful_worker<F: RuntimeFactors>(
         tracing::error!(component_id, instance_id, "run_concurrent failed: {e:?}");
     }
 
-    // 7. run_concurrent has returned (channel closed) — call lifecycle::suspend
-    tracing::info!(component_id, instance_id, "Suspending stateful instance");
-    if let Err(e) = suspend_func.call_async(&mut store, ()).await {
-        tracing::error!(
-            component_id,
-            instance_id,
-            "lifecycle::suspend failed: {e:?}"
-        );
-    }
+    // 7 + 8. run_concurrent has returned (channel closed): suspend and flush.
+    // No request causes a suspension (idle timeout / eviction / shutdown does),
+    // so this deliberately gets its own clearly-named ROOT trace rather than
+    // being glued to whichever request happened to run last.
+    let suspend = async {
+        // As during activation: guest host calls made inside `suspend()` (e.g.
+        // persisting state to SQLite) run detached on the store's event loop —
+        // fallback-parent them to this span.
+        if let Some(otel) = store
+            .data_mut()
+            .factors_instance_state_mut()
+            .get::<OtelFactor>()
+        {
+            otel.set_host_parent_context_from_span(&tracing::Span::current());
+        }
 
-    // 8. Flush local-first SQLite databases (e.g. Turso sync) to their remote now
-    //    that the instance has suspended, so any writes (including ones made in
-    //    `suspend()`) are pushed before the instance is dropped. Grab the
-    //    connections, then await outside the store borrow.
-    let to_sync = store
-        .data_mut()
-        .factors_instance_state_mut()
-        .get::<spin_factor_sqlite::SqliteFactor>()
-        .map(|s| s.connections_to_sync())
-        .unwrap_or_default();
-    for conn in to_sync {
-        if let Err(e) = conn.sync().await {
-            tracing::warn!(
+        // 7. Call lifecycle::suspend
+        tracing::info!(component_id, instance_id, "Suspending stateful instance");
+        if let Err(e) = suspend_func.call_async(&mut store, ()).await {
+            tracing::error!(
                 component_id,
                 instance_id,
-                "sqlite sync on suspend failed: {e:?}"
+                "lifecycle::suspend failed: {e:?}"
             );
         }
-    }
+
+        // 8. Flush local-first SQLite databases (e.g. Turso sync) to their remote now
+        //    that the instance has suspended, so any writes (including ones made in
+        //    `suspend()`) are pushed before the instance is dropped. Grab the
+        //    connections, then await outside the store borrow.
+        let to_sync = store
+            .data_mut()
+            .factors_instance_state_mut()
+            .get::<spin_factor_sqlite::SqliteFactor>()
+            .map(|s| s.connections_to_sync())
+            .unwrap_or_default();
+        for conn in to_sync {
+            if let Err(e) = conn.sync().await {
+                tracing::warn!(
+                    component_id,
+                    instance_id,
+                    "sqlite sync on suspend failed: {e:?}"
+                );
+            }
+        }
+    };
+    suspend
+        .instrument(suspend_span(component_id, instance_id))
+        .await;
 
     Ok(())
+}
+
+/// Span for the guest execution of one stateful request.
+///
+/// Explicitly parented to the dispatching caller's span — captured on the
+/// caller's task and carried across the worker channel in [`HttpTask`] — since
+/// tracing context does not cross an mpsc channel by itself.
+fn execute_wasm_span(
+    parent: &tracing::Span,
+    component_id: &str,
+    instance_id: &str,
+    method: &http::Method,
+    path: &str,
+) -> tracing::Span {
+    tracing::info_span!(
+        parent: parent,
+        "spin_trigger_http.execute_wasm",
+        "otel.name" = format!("execute_wasm_component {component_id}"),
+        component_id = %component_id,
+        instance_id = %instance_id,
+        "http.request.method" = %method,
+        "url.path" = %path,
+    )
+}
+
+/// Span covering a stateful instance's activation: store/instance creation and
+/// `lifecycle::instantiate` (restore). Parented to the request that triggered
+/// the (re)activation so it appears in that request's trace.
+fn activation_span(parent: &tracing::Span, component_id: &str, instance_id: &str) -> tracing::Span {
+    tracing::info_span!(
+        parent: parent,
+        "spin_trigger_http.stateful_activate",
+        "otel.name" = format!("stateful-activate {component_id}/{instance_id}"),
+        component_id = %component_id,
+        instance_id = %instance_id,
+    )
+}
+
+/// Root span covering a stateful instance's suspension: `lifecycle::suspend`
+/// plus the final SQLite sync flush. Suspension is driven by the idle checker
+/// or eviction — not by any request — so it is an explicit trace root.
+fn suspend_span(component_id: &str, instance_id: &str) -> tracing::Span {
+    tracing::info_span!(
+        parent: None,
+        "spin_trigger_http.stateful_suspend",
+        "otel.name" = format!("stateful-suspend {component_id}/{instance_id}"),
+        component_id = %component_id,
+        instance_id = %instance_id,
+    )
 }
 
 /// Dispatch a single HTTP request to the component's handler within run_concurrent.
@@ -690,4 +821,129 @@ fn wasi_http<F: RuntimeFactors>(data: &mut StoreData<F>) -> Result<WasiHttpCtxVi
         data.factors_instance_state_mut(),
     )
     .context("missing OutboundHttpFactor")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use tracing::span::Attributes;
+    use tracing::{Id, Subscriber};
+    use tracing_subscriber::layer::{Context as LayerContext, Layer, SubscriberExt as _};
+    use tracing_subscriber::registry::LookupSpan;
+
+    /// Records every span's (name, parent id) so tests can assert ancestry.
+    #[derive(Default, Clone)]
+    struct SpanRecorder(Arc<Mutex<HashMap<u64, (String, Option<u64>)>>>);
+
+    impl SpanRecorder {
+        fn parent_of(&self, id: u64) -> Option<u64> {
+            self.0.lock().unwrap().get(&id).and_then(|(_, p)| *p)
+        }
+
+        /// Walk the recorded parent chain from `id` up to the root.
+        fn ancestors(&self, id: u64) -> Vec<u64> {
+            let mut ancestors = Vec::new();
+            let mut current = self.parent_of(id);
+            while let Some(parent) = current {
+                ancestors.push(parent);
+                current = self.parent_of(parent);
+            }
+            ancestors
+        }
+    }
+
+    impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for SpanRecorder {
+        fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: LayerContext<'_, S>) {
+            let parent = if attrs.is_root() {
+                None
+            } else if let Some(parent) = attrs.parent() {
+                Some(parent.into_u64())
+            } else {
+                ctx.current_span().id().map(|id| id.into_u64())
+            };
+            self.0
+                .lock()
+                .unwrap()
+                .insert(id.into_u64(), (attrs.metadata().name().to_string(), parent));
+        }
+    }
+
+    fn recording_subscriber() -> (SpanRecorder, impl Subscriber + Send + Sync) {
+        let recorder = SpanRecorder::default();
+        let subscriber = tracing_subscriber::registry().with(recorder.clone());
+        (recorder, subscriber)
+    }
+
+    /// The enqueuer's span must survive the trip across the worker channel:
+    /// `dispatch` captures `Span::current()` into [`HttpTask`], and the worker —
+    /// running on a different task with no ambient span — parents its
+    /// per-request `execute_wasm` span to it. Uses a current-thread runtime so
+    /// the spawned "worker" polls under the same (thread-local) subscriber.
+    #[tokio::test]
+    async fn execute_wasm_span_has_enqueuer_span_as_ancestor() {
+        let (recorder, subscriber) = recording_subscriber();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        // Caller side: the request's span is current at dispatch time, exactly
+        // as in `StatefulInstanceManager::dispatch`.
+        let request_span = tracing::info_span!("test_request_span");
+        let captured = request_span.in_scope(tracing::Span::current);
+
+        let (task_tx, mut task_rx) = mpsc::channel::<tracing::Span>(1);
+        task_tx.send(captured).await.unwrap();
+        drop(task_tx);
+
+        // Worker side: a separate task, no ambient span.
+        let worker = tokio::spawn(async move {
+            let parent = task_rx.recv().await.unwrap();
+            execute_wasm_span(&parent, "kernel", "instance-1", &http::Method::GET, "/tick")
+        });
+        let span = worker.await.unwrap();
+
+        let span_id = span.id().expect("execute_wasm span not enabled").into_u64();
+        let request_id = request_span
+            .id()
+            .expect("request span not enabled")
+            .into_u64();
+        assert!(
+            recorder.ancestors(span_id).contains(&request_id),
+            "the dispatching request's span must be an ancestor of the worker's execute_wasm span"
+        );
+    }
+
+    /// Activation is parented to the request that triggered it, across the
+    /// same task boundary (`spawn_worker` captures the creator's span).
+    #[tokio::test]
+    async fn activation_span_is_parented_to_creator() {
+        let (recorder, subscriber) = recording_subscriber();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let request_span = tracing::info_span!("test_request_span");
+        let creator = request_span.in_scope(tracing::Span::current);
+
+        let span = tokio::spawn(async move { activation_span(&creator, "kernel", "instance-1") })
+            .await
+            .unwrap();
+
+        let request_id = request_span.id().unwrap().into_u64();
+        assert!(
+            recorder
+                .ancestors(span.id().unwrap().into_u64())
+                .contains(&request_id)
+        );
+    }
+
+    /// Suspension is driven by the idle checker, not a request: its span must
+    /// be a root even when some other span happens to be current.
+    #[test]
+    fn suspend_span_is_a_root() {
+        let (recorder, subscriber) = recording_subscriber();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let ambient = tracing::info_span!("ambient");
+        let span = ambient.in_scope(|| suspend_span("kernel", "instance-1"));
+
+        assert_eq!(recorder.parent_of(span.id().unwrap().into_u64()), None);
+    }
 }

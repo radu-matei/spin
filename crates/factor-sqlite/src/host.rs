@@ -135,6 +135,7 @@ impl v3::Host for InstanceState {
 impl v3::HostConnection for InstanceState {
     #[instrument(name = "spin_sqlite.open", skip(self), err(level = Level::INFO), fields(otel.kind = "client", {otel_attribute::DB_SYSTEM_NAME} = "sqlite", sqlite.backend = Empty))]
     async fn open(&mut self, database: String) -> Result<Resource<v3::Connection>, v3::Error> {
+        self.otel.reparent_tracing_span();
         self.open_impl(database).await
     }
 
@@ -145,6 +146,7 @@ impl v3::HostConnection for InstanceState {
         query: String,
         parameters: Vec<v3::Value>,
     ) -> Result<v3::QueryResult, v3::Error> {
+        self.otel.reparent_tracing_span();
         self.execute_impl(connection, query, parameters).await
     }
 

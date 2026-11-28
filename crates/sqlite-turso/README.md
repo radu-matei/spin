@@ -24,7 +24,9 @@ includes it (it pulls the large, beta Turso dependency). Select it per database
 label in your runtime config:
 
 ```toml
-# A normal (shared) Turso-synced database:
+# A normal (shared) Turso-synced database. The label names the database:
+# local file shared-notes.db, Cloud database <prefix>shared-notes-<hash>
+# (see "Shared (non-instance) database naming" below).
 [sqlite_database.notes]
 type = "turso"
 url = "http://127.0.0.1:8080"     # the hosted Turso engine to sync with
@@ -66,6 +68,32 @@ that replaces the connection creator with a per-instance one
 so each instance is fully isolated, locally and remotely. (Unlike key-value,
 which key-prefixes one shared store, a per-instance SQLite database is a separate
 database — which the hosted engine is expected to create on first sync.)
+
+## Shared (non-instance) database naming
+
+Every label that is **not** instance-scoped gets its **own** database, named after
+its runtime-config label. A `[sqlite_database.<label>]` entry with `type = "turso"`
+maps to:
+
+- a local file: `<state-dir>/<local_dir>/shared-<label>.db`
+- a remote database derived from `shared-<label>` — with `provision = "platform"`
+  that is `<name_prefix>shared-<label>-<hash>` (e.g. `spin-shared-snapshots-…`),
+  so each label is findable by name in the Turso dashboard.
+
+The label is slugged the same way instance ids are for Cloud names: lowercased,
+non-alphanumeric characters become `-`, runs collapsed. So an app with two shared
+labels (say `snapshots` and `registry`) gets two fully separate databases, locally
+and remotely — the label mapping in the runtime config is honored.
+
+> **Migration note:** older builds of this branch collapsed *every* shared label to
+> a single database named `shared` — one local `shared.db` and one Cloud database
+> named `<prefix>shared-<hash>`, with all labels' tables commingled in it. After
+> this change each shared label provisions **fresh** under its own
+> `shared-<label>` name; the old `shared` database is not read or migrated. If a
+> pre-existing deployment has data you care about, copy it out manually (e.g.
+> `.dump` the old database and restore the relevant tables into each new
+> per-label database), then drop the old `shared` database and delete the old
+> local `shared.db` file.
 
 ## Sync timing
 

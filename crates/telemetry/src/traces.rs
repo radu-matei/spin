@@ -60,8 +60,14 @@ pub(crate) fn otel_tracing_layer<S: Subscriber + for<'span> LookupSpan<'span>>(
 
     let env_filter = match EnvFilter::try_from_env("SPIN_OTEL_TRACING_LEVEL") {
         Ok(filter) => filter,
-        // If it isn't set or it fails to parse default to info
-        Err(_) => EnvFilter::new("info"),
+        // If it isn't set or it fails to parse, default to info — except for the
+        // Turso engine's internals: `turso_core` instruments every database
+        // `connect` at INFO (two sub-millisecond spans per call), which the
+        // background sync loop triggers on every interval, flooding the default
+        // trace view with parentless two-span traces. Demote those crates to
+        // WARN by default; setting SPIN_OTEL_TRACING_LEVEL replaces this
+        // default entirely (e.g. `info,turso_core=info` opts back in).
+        Err(_) => EnvFilter::new("info,turso_core=warn,turso_sync_engine=warn"),
     };
 
     Ok(tracing_opentelemetry::layer()
