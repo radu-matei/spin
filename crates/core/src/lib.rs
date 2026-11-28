@@ -83,6 +83,12 @@ impl Default for Config {
         inner.epoch_interruption(true);
         inner.wasm_component_model(true);
         inner.wasm_component_model_async(true);
+        // The unkernel example parks explicit component threads across calls.
+        // Keep this experimental feature opt-in for the rest of the catalog.
+        if std::env::var("SPIN_COMPONENT_MODEL_THREADING").as_deref() == Ok("1") {
+            inner.wasm_component_model_threading(true);
+            inner.wasm_exceptions(true);
+        }
         // If targeting musl, disable native unwind to address this issue:
         // https://github.com/spinframework/spin/issues/2889
         // TODO: remove this when wasmtime is updated to >= v27.0.0
@@ -244,7 +250,8 @@ fn use_pooling_allocator_by_default() -> bool {
                 // NB: the maximum size is in wasm pages so take out the 16-bits
                 // of wasm page size here from the maximum size.
                 let ty = wasmtime::MemoryType::new64(0, Some(1 << (BITS_TO_TEST - 16)));
-                wasmtime::Memory::new(&mut store, ty).is_ok()
+                ty.and_then(|ty| wasmtime::Memory::new(&mut store, ty))
+                    .is_ok()
             }
             Err(_) => {
                 tracing::debug!(

@@ -38,7 +38,7 @@ spin-factors-executor = { path = "../factors-executor" }
 spin-telemetry = { path = "../telemetry" }
 spin-tls = { path = "../tls" }
 spin-world = { path = "../world" }
-tokio = { workspace = true, features = ["fs", "rt"] }
+tokio = { workspace = true, features = ["fs", "rt", "sync"] }
 tracing = { workspace = true }
 
 [dev-dependencies]

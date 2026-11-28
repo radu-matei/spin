@@ -148,3 +148,43 @@ impl spin_factor_sqlite::Connection for MockConnection {
         Ok(456)
     }
 }
+
+#[tokio::test]
+async fn private_database_requires_successful_instance_preparation() -> anyhow::Result<()> {
+    let env = TestEnvironment::new(TestFactors {
+        sqlite: SqliteFactor::new(),
+    })
+    .extend_manifest(toml! {
+        [component.test-component]
+        source = "does-not-exist.wasm"
+        sqlite_databases = ["instance-db"]
+    })
+    .runtime_config(TestFactorsRuntimeConfig {
+        sqlite: Some(RuntimeConfig {
+            connection_creators: HashMap::from([(
+                "instance-db".to_owned(),
+                Arc::new(MockConnectionCreator) as Arc<dyn spin_factor_sqlite::ConnectionCreator>,
+            )]),
+        }),
+    })?;
+    let mut state = env.build_instance_state().await?;
+    assert!(matches!(
+        state.sqlite.open("instance-db".into()).await,
+        Err(v2::Error::AccessDenied)
+    ));
+    let error = state
+        .sqlite
+        .prepare_instance("test-component", "private")
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("does not support private instance databases")
+    );
+    assert!(matches!(
+        state.sqlite.open("instance-db".into()).await,
+        Err(v2::Error::AccessDenied)
+    ));
+    Ok(())
+}

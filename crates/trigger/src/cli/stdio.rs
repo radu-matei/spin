@@ -234,6 +234,9 @@ impl AsyncWrite for ComponentStdioWriter {
                         Ok(w) => w,
                         Err(e) => return Poll::Ready(Err(e)),
                     };
+                    if written > 0 {
+                        spin_telemetry::logs::handle_app_log(&buf[..written], &this.component_id);
+                    }
                     return Poll::Ready(Ok(written));
                 }
                 ComponentStdioWriterInner::Forward {
@@ -249,6 +252,14 @@ impl AsyncWrite for ComponentStdioWriter {
                             Ok(w) => w,
                             Err(e) => return Poll::Ready(Err(e)),
                         };
+                        // Emit once when the primary sink accepts bytes. A
+                        // pending/partial stderr follow must not duplicate them.
+                        if written > 0 {
+                            spin_telemetry::logs::handle_app_log(
+                                &buf[..written],
+                                &this.component_id,
+                            );
+                        }
                         if *follow {
                             *state = ComponentStdioWriterState::Follow(0..written);
                         } else {
@@ -324,17 +335,21 @@ impl AsyncWrite for ComponentStdioWriter {
 
 impl std::io::Write for ComponentStdioWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        spin_telemetry::logs::handle_app_log(buf, &self.component_id);
-
         match &mut self.inner {
             ComponentStdioWriterInner::Inherit => {
-                std::io::stderr().write_all(buf)?;
-                Ok(buf.len())
+                let written = std::io::stderr().write(buf)?;
+                if written > 0 {
+                    spin_telemetry::logs::handle_app_log(&buf[..written], &self.component_id);
+                }
+                Ok(written)
             }
             ComponentStdioWriterInner::Forward {
                 sync_file, follow, ..
             } => {
                 let written = sync_file.write(buf)?;
+                if written > 0 {
+                    spin_telemetry::logs::handle_app_log(&buf[..written], &self.component_id);
+                }
                 if *follow {
                     std::io::stderr().write_all(&buf[..written])?;
                 }
@@ -365,4 +380,75 @@ fn bullet_list<S: std::fmt::Display>(items: impl IntoIterator<Item = S>) -> Stri
         .map(|item| format!("  - {item}"))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct LogCapture(Arc<Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for LogCapture {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Logs<'a>(&'a mut Vec<String>);
+            impl tracing::field::Visit for Logs<'_> {
+                fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+                fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                    if field.name() == "app_log" {
+                        self.0.push(value.to_owned());
+                    }
+                }
+            }
+            event.record(&mut Logs(&mut self.0.lock().unwrap()));
+        }
+    }
+
+    #[tokio::test]
+    async fn async_partial_writes_emit_only_accepted_bytes_once() {
+        use tokio::io::AsyncWriteExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stdout.txt");
+        let mut writer = ComponentStdioWriter::new_forward("kernel", &path, false).unwrap();
+        if let ComponentStdioWriterInner::Forward { async_file, .. } = &mut writer.inner {
+            // Force partial writes, with the file worker producing Pending
+            // between accepted buffers. Retrying a poll must not repeat a log.
+            async_file.set_max_buf_size(3);
+        }
+        let capture = LogCapture::default();
+        let _subscriber = tracing::subscriber::set_default(capture.clone());
+        writer.write_all(b"abcdefgh").await.unwrap();
+        writer.write_all(b"").await.unwrap();
+        writer.flush().await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"abcdefgh");
+        assert_eq!(*capture.0.lock().unwrap(), ["abc", "def", "gh"]);
+    }
+
+    #[test]
+    fn failed_sync_writes_do_not_emit_guest_logs() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stdout.txt");
+        let mut writer = ComponentStdioWriter::new_forward("kernel", &path, false).unwrap();
+        if let ComponentStdioWriterInner::Forward { sync_file, .. } = &mut writer.inner {
+            *sync_file = std::fs::File::open(&path).unwrap(); // read-only sink
+        }
+        let capture = LogCapture::default();
+        let _subscriber = tracing::subscriber::set_default(capture.clone());
+        assert!(writer.write(b"not accepted").is_err());
+        assert!(capture.0.lock().unwrap().is_empty());
+    }
 }

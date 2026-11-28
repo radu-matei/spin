@@ -1,0 +1,15 @@
+package spin:stateful-component@0.2.0;
+
+/// Exclusive lifecycle hooks exported by a stateful component.
+interface lifecycle {
+  /// Restore state before the runtime dispatches any handlers.
+  /// A trap prevents activation but does not undo already committed writes.
+  initialize: async func(id: string);
+
+  /// Persist in-memory state. May run periodically and before suspension,
+  /// but never concurrently with handlers. This hook is best-effort;
+  /// critical state should be persisted while handling requests.
+  /// A successful periodic snapshot retains the live instance. Neither hook
+  /// serializes Wasm memory or implicitly wraps storage writes in a transaction.
+  snapshot: async func();
+}

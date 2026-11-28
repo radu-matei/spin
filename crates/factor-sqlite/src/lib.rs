@@ -128,6 +128,23 @@ fn ensure_allowed_databases_are_configured(
 /// Metadata key for a list of allowed databases for a component.
 pub const ALLOWED_DATABASES_KEY: MetadataKey<Vec<String>> = MetadataKey::new("databases");
 
+/// A private database belonging to a stateful component's logical instance.
+pub const INSTANCE_DB_LABEL: &str = "instance-db";
+
+/// Storage lifetime is independent of guest SQL connection resources.
+#[async_trait]
+pub trait InstanceDatabase: Send + Sync {
+    /// Wait for accepted native work, including work whose caller was cancelled.
+    async fn quiesce(&self) -> anyhow::Result<()>;
+    /// Whether a guest connection still owns an unfinished transaction.
+    fn has_open_transactions(&self) -> bool;
+}
+
+pub struct PreparedInstance {
+    pub creator: Arc<dyn ConnectionCreator>,
+    pub database: Arc<dyn InstanceDatabase>,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     /// A map from component id to a set of allowed database labels.
@@ -137,6 +154,12 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub fn supports_private_database(&self) -> bool {
+        self.connection_creators
+            .get(INSTANCE_DB_LABEL)
+            .is_some_and(|c| c.supports_instances())
+    }
+
     /// Create a new `AppState`
     pub fn new(
         allowed_databases: HashMap<String, Arc<HashSet<String>>>,
@@ -174,6 +197,19 @@ impl AppState {
 /// A creator of a connections for a particular SQLite database.
 #[async_trait]
 pub trait ConnectionCreator: Send + Sync {
+    fn supports_instances(&self) -> bool {
+        false
+    }
+
+    /// Prepare isolated storage before calling the guest lifecycle initializer.
+    async fn prepare_instance(
+        &self,
+        _component_id: &str,
+        _instance_id: &str,
+    ) -> anyhow::Result<PreparedInstance> {
+        anyhow::bail!("this SQLite backend does not support private instance databases")
+    }
+
     /// Get a *new* [`Connection`]
     ///
     /// The connection should be a new connection, not a reused one.

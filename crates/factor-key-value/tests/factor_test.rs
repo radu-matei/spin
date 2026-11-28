@@ -99,6 +99,30 @@ async fn errors_when_store_is_not_allowed() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn stateless_components_cannot_open_instance_store() -> anyhow::Result<()> {
+    let mut runtime_config = RuntimeConfig::default();
+    runtime_config.add_store_manager("instance-store".into(), mock_store_manager());
+    let env = TestEnvironment::new(TestFactors {
+        key_value: KeyValueFactor::new(),
+    })
+    .extend_manifest(toml! {
+        [component.test-component]
+        source = "does-not-exist.wasm"
+        key_value_stores = ["instance-store"]
+    });
+    let mut state = env
+        .runtime_config(runtime_config)?
+        .build_instance_state()
+        .await?;
+    assert!(!state.key_value.allowed_stores().contains("instance-store"));
+    assert!(matches!(
+        state.key_value.open("instance-store".into()).await?,
+        Err(Error::AccessDenied)
+    ));
+    Ok(())
+}
+
 fn mock_store_manager() -> Arc<dyn StoreManager> {
     Arc::new(MockStoreManager)
 }

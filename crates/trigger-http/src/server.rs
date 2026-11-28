@@ -27,7 +27,7 @@ use pin_project_lite::pin_project;
 use rand::RngExt;
 use spin_app::{APP_DESCRIPTION_KEY, APP_NAME_KEY};
 use spin_factor_outbound_http::{OutboundHttpFactor, SelfRequestOrigin};
-use spin_factors::RuntimeFactors;
+use spin_factors::{RuntimeFactors, RuntimeFactorsInstanceState};
 use spin_factors_executor::InstanceState;
 use spin_http::{
     app_info::AppInfo,
@@ -58,6 +58,7 @@ use crate::{
     instrument::{MatchedRoute, finalize_http_span, http_span, instrument_error},
     outbound_http::OutboundHttpInterceptor,
     spin::SpinHttpExecutor,
+    stateful::StatefulInstanceManager,
     wagi::WagiHttpExecutor,
     wasi::WasiHttpExecutor,
     wasip3::Wasip3HttpExecutor,
@@ -104,10 +105,18 @@ pub struct HttpServer<F: RuntimeFactors> {
     component_trigger_configs: HashMap<spin_http::routes::TriggerLookupKey, HttpTriggerConfig>,
     // Component ID -> handler type
     component_handler_types: HashMap<String, HandlerType<HttpHandlerState<F>>>,
+    /// Manager for stateful component instances.
+    stateful_manager: Arc<StatefulInstanceManager<F>>,
+    /// A weak self-reference, populated once the server is wrapped in an `Arc`.
+    ///
+    /// Allows stateful stores to install outbound interception without creating
+    /// a reference cycle between the server and the instance manager.
+    pub(crate) self_weak: Arc<OnceLock<Weak<HttpServer<F>>>>,
 }
 
 impl<F: RuntimeFactors> HttpServer<F> {
     /// Create a new [`HttpServer`].
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         listen_addr: SocketAddr,
         tls_config: Option<TlsConfig>,
@@ -116,7 +125,9 @@ impl<F: RuntimeFactors> HttpServer<F> {
         http1_max_buf_size: Option<usize>,
         reuse_config: InstanceReuseConfig,
         output_format: OutputFormat,
+        stateful_config: crate::stateful::StatefulConfig,
     ) -> anyhow::Result<Self> {
+        crate::stateful_validation::validate(&trigger_app)?;
         // This needs to be a vec before building the router to handle duplicate routes
         let component_trigger_configs = trigger_app
             .app()
@@ -160,6 +171,11 @@ impl<F: RuntimeFactors> HttpServer<F> {
 
         let trigger_app = Arc::new(trigger_app);
 
+        // Populated with a weak self-reference once the server is wrapped in an
+        // `Arc` (see `HttpTrigger::into_server`). Stateful stores use it to
+        // install outbound interception.
+        let self_weak: Arc<OnceLock<Weak<HttpServer<F>>>> = Arc::new(OnceLock::new());
+
         let app_id: Arc<str> = trigger_app
             .app()
             .get_metadata(APP_NAME_KEY)?
@@ -181,6 +197,14 @@ impl<F: RuntimeFactors> HttpServer<F> {
                 spin_http::routes::TriggerLookupKey::Trigger(_) => None,
             })
             .collect::<anyhow::Result<_>>()?;
+
+        let stateful_manager = Arc::new(StatefulInstanceManager::new(
+            trigger_app.clone(),
+            stateful_config,
+            self_weak.clone(),
+        )?);
+        stateful_manager.start_idle_checker();
+
         Ok(Self {
             listen_addr,
             local_addr: OnceLock::new(),
@@ -193,6 +217,8 @@ impl<F: RuntimeFactors> HttpServer<F> {
             component_trigger_configs,
             component_handler_types,
             output_format,
+            stateful_manager,
+            self_weak,
             request_deadline: reuse_config.request_deadline,
         })
     }
@@ -251,6 +277,20 @@ impl<F: RuntimeFactors> HttpServer<F> {
             self.serve_http(listener).await?;
         }
         Ok(())
+    }
+
+    /// Drain and snapshot stateful instances before releasing their storage.
+    pub async fn shutdown(&self) {
+        self.stateful_manager.shutdown().await;
+    }
+
+    pub(crate) fn self_request_origin(&self) -> anyhow::Result<SelfRequestOrigin> {
+        let scheme = if self.tls_config.is_some() {
+            Scheme::HTTPS
+        } else {
+            Scheme::HTTP
+        };
+        SelfRequestOrigin::create(scheme, &self.get_local_addr().to_string())
     }
 
     async fn search_for_free_port(&self) -> anyhow::Result<TcpListener> {
@@ -463,6 +503,18 @@ impl<F: RuntimeFactors> HttpServer<F> {
                 Self::internal_error(None, route_match.raw_route())
             }
         }
+    }
+
+    /// Handle a request to a stateful component instance via `spin.alt`.
+    pub async fn handle_stateful_request(
+        self: &Arc<Self>,
+        req: Request<Body>,
+        component_id: &str,
+        instance_id: &str,
+    ) -> anyhow::Result<Response<Body>> {
+        self.stateful_manager
+            .handle_request(req, component_id, instance_id)
+            .await
     }
 
     pub(crate) fn trigger_instance_builder(
@@ -766,7 +818,7 @@ pub(crate) struct HttpWorkerState<F: RuntimeFactors> {
 
 impl<F: RuntimeFactors> WorkerState for HttpWorkerState<F> {
     type StoreData = InstanceState<F::InstanceState, ()>;
-    type RequestData = ();
+    type RequestData = tracing::Span;
 
     fn should_accept_request(&self, concurrent_count: usize, total_count: usize) -> ShouldAccept {
         if total_count >= self.max_instance_reuse_count {
@@ -780,10 +832,19 @@ impl<F: RuntimeFactors> WorkerState for HttpWorkerState<F> {
 
     fn on_request_start(
         &self,
-        _: StoreContextMut<'_, Self::StoreData>,
-        _: Self::RequestData,
+        mut store: StoreContextMut<'_, Self::StoreData>,
+        parent_span: Self::RequestData,
         _: TaskGroupId,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + Sync + 'static>> {
+        // Host imports execute on the worker's event loop, outside the caller's
+        // tracing scope. Preserve the request span for the OTEL factor's fallback.
+        if let Some(otel) = store
+            .data_mut()
+            .factors_instance_state_mut()
+            .get::<spin_factor_otel::OtelFactor>()
+        {
+            otel.set_host_parent_context_from_span(&parent_span);
+        }
         Box::pin(tokio::time::sleep(self.request_timeout))
     }
 

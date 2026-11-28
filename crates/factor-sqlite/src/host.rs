@@ -21,6 +21,7 @@ pub struct InstanceState {
     connections: spin_resource_table::Table<Arc<dyn Connection>>,
     /// A map from database label to connection creators.
     connection_creators: HashMap<String, Arc<dyn ConnectionCreator>>,
+    instance_database: Option<Arc<dyn crate::InstanceDatabase>>,
     otel: OtelFactorState,
 }
 
@@ -37,6 +38,7 @@ impl InstanceState {
             allowed_databases,
             connections: spin_resource_table::Table::new(256),
             connection_creators,
+            instance_database: None,
             otel,
         }
     }
@@ -53,7 +55,9 @@ impl InstanceState {
     }
 
     async fn open_impl<T: 'static>(&mut self, database: String) -> Result<Resource<T>, v3::Error> {
-        if !self.allowed_databases.contains(&database) {
+        if !self.allowed_databases.contains(&database)
+            || (database == crate::INSTANCE_DB_LABEL && self.instance_database.is_none())
+        {
             return Err(v3::Error::AccessDenied);
         }
         let conn = self
@@ -90,6 +94,34 @@ impl InstanceState {
     /// Get the set of allowed databases.
     pub fn allowed_databases(&self) -> &HashSet<String> {
         &self.allowed_databases
+    }
+
+    /// Bind the private database to its logical instance before initialization.
+    pub async fn prepare_instance(
+        &mut self,
+        component_id: &str,
+        instance_id: &str,
+    ) -> anyhow::Result<()> {
+        if !self.allowed_databases.contains(crate::INSTANCE_DB_LABEL) {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            self.instance_database.is_none(),
+            "instance storage already prepared"
+        );
+        let creator = self
+            .connection_creators
+            .get(crate::INSTANCE_DB_LABEL)
+            .ok_or_else(|| anyhow::anyhow!("instance-db is not configured"))?;
+        let prepared = creator.prepare_instance(component_id, instance_id).await?;
+        self.connection_creators
+            .insert(crate::INSTANCE_DB_LABEL.to_owned(), prepared.creator);
+        self.instance_database = Some(prepared.database);
+        Ok(())
+    }
+
+    pub fn database_owners(&self) -> Vec<Arc<dyn crate::InstanceDatabase>> {
+        self.instance_database.iter().cloned().collect()
     }
 }
 
@@ -161,7 +193,9 @@ impl<T> v3::HostConnectionWithStore<T> for crate::SqliteFactorData {
         // in and out of the Accessor. How to dedupe?
         let conn_creator = accessor.with(|mut access| {
             let host = access.get();
-            if !host.allowed_databases.contains(&database) {
+            if !host.allowed_databases.contains(&database)
+                || (database == crate::INSTANCE_DB_LABEL && host.instance_database.is_none())
+            {
                 return Err(v3::Error::AccessDenied);
             }
             host.connection_creators

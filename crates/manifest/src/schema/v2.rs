@@ -240,6 +240,7 @@ mod tests {
             key_value_stores: labels.clone(),
             sqlite_databases: labels,
             ai_models: vec![],
+            stateful: false,
             targets: None,
             build: None,
             tool: Map::new(),

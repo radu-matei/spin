@@ -26,6 +26,8 @@ serde_json = { workspace = true }
 spin-app = { path = "../app" }
 spin-compose = { path = "../compose" }
 spin-core = { path = "../core" }
+spin-factor-key-value = { path = "../factor-key-value" }
+spin-factor-sqlite = { path = "../factor-sqlite" }
 spin-factor-otel = { path = "../factor-otel" }
 spin-factor-outbound-http = { path = "../factor-outbound-http" }
 spin-factor-outbound-networking = { path = "../factor-outbound-networking" }
@@ -33,6 +35,7 @@ spin-factor-wasi = { path = "../factor-wasi" }
 spin-factors = { path = "../factors" }
 spin-factors-executor = { path = "../factors-executor" }
 spin-http = { path = "../http" }
+spin-locked-app = { path = "../locked-app" }
 spin-telemetry = { path = "../telemetry" }
 spin-trigger = { path = "../trigger" }
 spin-world = { path = "../world" }
@@ -40,9 +43,12 @@ terminal = { path = "../terminal" }
 tokio = { workspace = true, features = ["full"] }
 tokio-rustls = { workspace = true }
 tracing = { workspace = true }
-wasmtime = { workspace = true }
+wasmtime = { workspace = true, features = ["task-group-hook"] }
 wasmtime-wasi = { workspace = true }
 wasmtime-wasi-http = { workspace = true }
+
+[dev-dependencies]
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
 
 [lints]
 workspace = true

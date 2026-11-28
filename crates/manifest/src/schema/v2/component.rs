@@ -128,6 +128,11 @@ pub struct Component {
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     #[schemars(schema_with = "json_schema::map_of_toml_tables")]
     pub tool: Map<String, toml::Table>,
+    /// Retain a named component instance between requests. Stateful instances
+    /// export the initialize/snapshot lifecycle hooks and are addressed through
+    /// `spin.alt` by a routing component.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stateful: bool,
     /// If true, dependencies can invoke Spin APIs with the same permissions as the main
     /// component. If false, dependencies have no permissions (e.g. network,
     /// key-value stores, SQLite databases).

@@ -308,12 +308,20 @@ impl<T: Trigger<B::Factors>, B: RuntimeFactorsBuilder> FactorsTriggerCommand<T, 
         };
 
         let loader = ComponentLoaderImpl::new();
+        let shutdown = builder.trigger.shutdown_signal();
         let run_fut = builder
             .run(app, common_options, self.builder_args, &loader)
             .await?;
 
         let (abortable, abort_handle) = futures::future::abortable(run_fut);
-        ctrlc::set_handler(move || abort_handle.abort())?;
+        ctrlc::set_handler(move || {
+            if let Some(shutdown) = &shutdown {
+                tracing::info!("User requested shutdown: draining");
+                shutdown.request();
+            } else {
+                abort_handle.abort();
+            }
+        })?;
         match abortable.await {
             Ok(Ok(())) => {
                 tracing::info!("Trigger executor shut down: exiting");
@@ -407,7 +415,7 @@ impl<T: Trigger<B::Factors>, B: RuntimeFactorsBuilder> TriggerAppBuilder<T, B> {
         B::configure_app(&mut executor, &runtime_config, &common_options, &options)?;
         let executor = Arc::new(executor);
 
-        let configured_app = {
+        let mut configured_app = {
             let _sloth_guard = warn_if_wasm_build_slothful();
             executor
                 .load_app(
@@ -419,6 +427,23 @@ impl<T: Trigger<B::Factors>, B: RuntimeFactorsBuilder> TriggerAppBuilder<T, B> {
                 )
                 .await?
         };
+
+        // A trigger may need additional components, such as stateful HTTP
+        // components reached through spin.alt. Leave unrelated unused components
+        // unloaded: their imports may not be supported by this executor.
+        let mut unloaded = Vec::new();
+        for component in configured_app.app().components() {
+            if !configured_app.has_component(component.id())
+                && self.trigger.should_load_untriggered_component(&component)?
+            {
+                unloaded.push(component.id().to_owned());
+            }
+        }
+        for component_id in unloaded {
+            configured_app
+                .load_component(loader, &component_id, &T::trigger_dependencies_composer())
+                .await?;
+        }
 
         Ok(configured_app)
     }

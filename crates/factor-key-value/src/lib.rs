@@ -26,7 +26,7 @@ pub use host::{
 pub use runtime_config::RuntimeConfig;
 use spin_core::async_trait;
 pub use spin_world::spin::key_value::key_value as v3;
-pub use util::DelegatingStoreManager;
+pub use util::{DelegatingStoreManager, INSTANCE_STORE_LABEL, InstanceScopedStoreManager};
 
 /// A factor that provides key-value storage.
 #[derive(Default)]
@@ -132,6 +132,7 @@ impl Factor for KeyValueFactor {
             allowed_stores,
             semaphore: app_state.semaphore.clone(),
             otel,
+            instance_id: None,
         })
     }
 }
@@ -216,6 +217,19 @@ pub struct InstanceBuilder {
     /// App-scoped semaphore shared by all component instances for this app.
     semaphore: ConnectionSemaphore,
     otel: OtelFactorState,
+    /// If set, the [`INSTANCE_STORE_LABEL`] store is scoped to this instance
+    /// ID so each stateful component instance sees isolated data.
+    instance_id: Option<String>,
+}
+
+impl InstanceBuilder {
+    /// Scope the [`INSTANCE_STORE_LABEL`] store to the given instance ID.
+    ///
+    /// Used by stateful components so each long-lived instance gets its own
+    /// isolated key namespace within the shared underlying store.
+    pub fn set_instance_id(&mut self, instance_id: String) {
+        self.instance_id = Some(instance_id);
+    }
 }
 
 impl FactorInstanceBuilder for InstanceBuilder {
@@ -224,10 +238,22 @@ impl FactorInstanceBuilder for InstanceBuilder {
     fn build(self) -> anyhow::Result<Self::InstanceState> {
         let Self {
             store_manager,
-            allowed_stores,
+            mut allowed_stores,
             semaphore,
             otel,
+            instance_id,
         } = self;
+        let store_manager: Arc<dyn StoreManager> = match instance_id {
+            Some(instance_id) => {
+                Arc::new(InstanceScopedStoreManager::new(store_manager, instance_id))
+            }
+            None => {
+                // The private label is granted only when the stateful runtime
+                // supplies an identity, never by a stateless manifest alone.
+                allowed_stores.remove(INSTANCE_STORE_LABEL);
+                store_manager
+            }
+        };
         Ok(KeyValueDispatch::new_with_capacity_and_semaphore(
             allowed_stores,
             store_manager,

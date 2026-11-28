@@ -200,6 +200,13 @@ async fn handle_2026_03_15<T: RuntimeFactorsInstanceState, U: Send>(
         )
         .unwrap()
     };
+    if let Some(otel) = store
+        .data_mut()
+        .factors_instance_state_mut()
+        .get::<spin_factor_otel::OtelFactor>()
+    {
+        otel.set_host_parent_context_from_span(&tracing::Span::current());
+    }
     let (request, request_io_result) = p3::Request::from_http(view(store.data_mut()).hooks, req);
     let request = view(store.data_mut()).table.push(request)?;
 

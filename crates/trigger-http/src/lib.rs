@@ -6,6 +6,9 @@ mod middleware;
 mod outbound_http;
 mod server;
 mod spin;
+pub mod stateful;
+mod stateful_tracing;
+mod stateful_validation;
 mod tls;
 mod wagi;
 mod wasi;
@@ -137,6 +140,40 @@ pub struct CliArgs {
     /// at random for each new instance.
     #[clap(long, default_value = "1s", value_parser = parse_duration_range)]
     pub idle_instance_timeout: Range<Duration>,
+
+    /// How long a stateful component instance can remain idle before being
+    /// snapshotted and removed from memory. Defaults to 300s (5 minutes).
+    ///
+    /// A number with no suffix or with an `s` suffix is interpreted as seconds;
+    /// other accepted suffixes include `ms` (milliseconds), `us` or `μs`
+    /// (microseconds), and `ns` (nanoseconds).
+    #[clap(long, default_value = "300s", value_parser = parse_duration)]
+    pub stateful_idle_timeout: Duration,
+
+    /// Period between stateful snapshots. Zero disables periodic snapshots.
+    #[clap(long, default_value = "60s", value_parser = parse_duration)]
+    pub stateful_snapshot_interval: Duration,
+
+    /// Maximum duration of initialize and snapshot hooks.
+    #[clap(long, default_value = "30s", value_parser = parse_duration)]
+    pub stateful_lifecycle_timeout: Duration,
+
+    /// Maximum duration to drain handlers before destroying an instance.
+    #[clap(long, default_value = "30s", value_parser = parse_duration)]
+    pub stateful_drain_timeout: Duration,
+
+    /// Maximum live stateful instances, including instances being drained.
+    #[clap(long, default_value = "1024", value_parser = clap::value_parser!(usize))]
+    pub stateful_max_instances: usize,
+
+    /// Maximum accepted or waiting requests for each stateful instance.
+    #[clap(long, default_value = "64", value_parser = clap::value_parser!(usize))]
+    pub stateful_max_requests: usize,
+
+    /// Maximum WebAssembly linear memory bytes for each stateful instance.
+    /// Omit to use the engine's default limit.
+    #[clap(long, value_parser = clap::value_parser!(usize))]
+    pub stateful_max_memory_bytes: Option<usize>,
 }
 
 impl CliArgs {
@@ -152,7 +189,7 @@ impl CliArgs {
     }
 }
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Debug)]
 pub enum Range<T> {
     Value(T),
     Bounds(T, T),
@@ -234,6 +271,12 @@ fn parse_duration_range(s: &str) -> Result<Range<Duration>, String> {
     parse_range::<ParsedDuration>(s).map(|v| v.map(|v| v.0))
 }
 
+fn parse_duration(s: &str) -> Result<Duration, String> {
+    s.parse::<ParsedDuration>()
+        .map(|d| d.0)
+        .map_err(|e| e.to_string())
+}
+
 #[derive(Clone, Copy)]
 pub struct InstanceReuseConfig {
     max_instance_reuse_count: Range<usize>,
@@ -283,6 +326,8 @@ pub struct HttpTrigger {
     /// Note that this might not be the actual socket address that ends up being bound to.
     /// If the port is set to 0, the actual address will be determined by the OS.
     listen_addr: SocketAddr,
+    stateful_config: stateful::StatefulConfig,
+    shutdown: spin_trigger::ShutdownSignal,
     tls_config: Option<TlsConfig>,
     find_free_port: bool,
     http1_max_buf_size: Option<usize>,
@@ -300,6 +345,17 @@ impl<F: RuntimeFactors> Trigger<F> for HttpTrigger {
         let find_free_port = cli_args.find_free_port;
         let http1_max_buf_size = cli_args.http1_max_buf_size;
         let output_format = cli_args.format;
+        let stateful_config = stateful::StatefulConfig {
+            idle_timeout: cli_args.stateful_idle_timeout,
+            snapshot_interval: cli_args.stateful_snapshot_interval,
+            lifecycle_timeout: cli_args.stateful_lifecycle_timeout,
+            drain_timeout: cli_args.stateful_drain_timeout,
+            max_instances: cli_args.stateful_max_instances,
+            max_requests_per_instance: cli_args.stateful_max_requests,
+            max_memory_bytes: cli_args.stateful_max_memory_bytes,
+            request_timeout: cli_args.request_timeout,
+        };
+        stateful_config.validate()?;
         let reuse_config = InstanceReuseConfig {
             max_instance_reuse_count: cli_args
                 .max_instance_reuse_count
@@ -314,7 +370,7 @@ impl<F: RuntimeFactors> Trigger<F> for HttpTrigger {
             idle_instance_timeout: cli_args.idle_instance_timeout,
         };
 
-        Self::new(
+        let mut trigger = Self::new(
             app,
             cli_args.address,
             cli_args.into_tls_config(),
@@ -322,15 +378,34 @@ impl<F: RuntimeFactors> Trigger<F> for HttpTrigger {
             http1_max_buf_size,
             reuse_config,
             output_format,
-        )
+            stateful_config.idle_timeout,
+        )?;
+        trigger.stateful_config = stateful_config;
+        Ok(trigger)
+    }
+
+    fn shutdown_signal(&self) -> Option<spin_trigger::ShutdownSignal> {
+        Some(self.shutdown.clone())
+    }
+
+    fn should_load_untriggered_component(
+        &self,
+        component: &spin_app::AppComponent<'_>,
+    ) -> anyhow::Result<bool> {
+        Ok(component
+            .get_metadata(spin_locked_app::STATEFUL_KEY)?
+            .unwrap_or(false))
     }
 
     async fn run(self, trigger_app: TriggerApp<F>) -> anyhow::Result<()> {
+        let shutdown = self.shutdown.clone();
         let server = self.into_server(trigger_app)?;
-
-        server.serve().await?;
-
-        Ok(())
+        let result = tokio::select! {
+            result = server.clone().serve() => result,
+            _ = shutdown.cancelled() => Ok(()),
+        };
+        server.shutdown().await;
+        result
     }
 
     fn trigger_dependencies_composer() -> impl spin_factors_executor::TriggerDependenciesComposer {
@@ -351,6 +426,7 @@ impl<F: RuntimeFactors> Trigger<F> for HttpTrigger {
 
 impl HttpTrigger {
     /// Create a new `HttpTrigger`.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         app: &spin_app::App,
         listen_addr: SocketAddr,
@@ -359,6 +435,7 @@ impl HttpTrigger {
         http1_max_buf_size: Option<usize>,
         reuse_config: InstanceReuseConfig,
         output_format: OutputFormat,
+        stateful_idle_timeout: Duration,
     ) -> anyhow::Result<Self> {
         Self::validate_app(app)?;
 
@@ -369,6 +446,11 @@ impl HttpTrigger {
             http1_max_buf_size,
             reuse_config,
             output_format,
+            stateful_config: stateful::StatefulConfig {
+                idle_timeout: stateful_idle_timeout,
+                ..Default::default()
+            },
+            shutdown: Default::default(),
         })
     }
 
@@ -384,6 +466,8 @@ impl HttpTrigger {
             http1_max_buf_size,
             reuse_config,
             output_format,
+            stateful_config,
+            shutdown: _,
         } = self;
         let server = Arc::new(HttpServer::new(
             listen_addr,
@@ -393,7 +477,11 @@ impl HttpTrigger {
             http1_max_buf_size,
             reuse_config,
             output_format,
+            stateful_config,
         )?);
+        // Populate the server's weak self-reference now that it lives in an
+        // `Arc`, so stateful stores can install outbound interception.
+        let _ = server.self_weak.set(Arc::downgrade(&server));
         Ok(server)
     }
 
@@ -493,6 +581,20 @@ pub fn dns_error(rcode: String, info_code: u16) -> ErrorCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duration_suffixes_are_matched_before_seconds() {
+        for (input, expected) in [
+            ("2", Duration::from_secs(2)),
+            ("2s", Duration::from_secs(2)),
+            ("2ms", Duration::from_millis(2)),
+            ("2us", Duration::from_micros(2)),
+            ("2μs", Duration::from_micros(2)),
+            ("2ns", Duration::from_nanos(2)),
+        ] {
+            assert_eq!(parse_duration(input).unwrap(), expected, "{input}");
+        }
+    }
 
     #[test]
     fn parse_listen_addr_prefers_ipv4() {

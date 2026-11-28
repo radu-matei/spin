@@ -13,7 +13,7 @@ use spin_factors::{
     runtime_config::toml::GetTomlValue,
 };
 use spin_sqlite_inproc::InProcDatabaseLocation;
-use spin_sqlite_libsql::LazyLibSqlConnection;
+use spin_sqlite_inproc::LocalInstanceDatabases;
 
 /// Spin's default resolution of runtime configuration for SQLite databases.
 ///
@@ -79,7 +79,27 @@ impl RuntimeConfigResolver {
             table.clone().try_into()?;
         let connection_creators = config
             .into_iter()
-            .map(|(k, v)| Ok((k, self.get_connection_creator(v)?)))
+            .map(|(label, config)| {
+                let creator = if label == spin_factor_sqlite::INSTANCE_DB_LABEL {
+                    anyhow::ensure!(
+                        config.type_ == "spin",
+                        "instance-db requires local SQLite (type = \"spin\")"
+                    );
+                    let local: InProcDatabase = config.config.try_into()?;
+                    anyhow::ensure!(
+                        !local.allow_attach_file,
+                        "instance-db disallows allow_attach_file"
+                    );
+                    let path = local
+                        .path
+                        .context("instance-db requires a directory path")?;
+                    Arc::new(LocalInstanceDatabases(self.local_database_dir.join(path)))
+                        as Arc<dyn ConnectionCreator>
+                } else {
+                    self.get_connection_creator(config)?
+                };
+                Ok((label, creator))
+            })
             .collect::<anyhow::Result<HashMap<_, _>>>()?;
 
         Ok(Some(spin_factor_sqlite::runtime_config::RuntimeConfig {
@@ -99,10 +119,6 @@ impl RuntimeConfigResolver {
                 Ok(Arc::new(
                     config.connection_creator(&self.local_database_dir)?,
                 ))
-            }
-            "libsql" => {
-                let config: LibSqlDatabase = config.config.try_into()?;
-                Ok(Arc::new(config.connection_creator()?))
             }
             _ => anyhow::bail!("Unknown database kind: {database_kind}"),
         }
@@ -167,45 +183,5 @@ impl InProcDatabase {
             Ok(Arc::new(connection) as _)
         };
         Ok(factory)
-    }
-}
-
-/// Configuration for a libSQL database.
-///
-/// This is used to deserialize the specific runtime config toml for libSQL databases.
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LibSqlDatabase {
-    url: String,
-    token: String,
-}
-
-impl LibSqlDatabase {
-    /// Get a new connection creator for a libSQL database.
-    fn connection_creator(self) -> anyhow::Result<impl ConnectionCreator> {
-        let url = check_url(&self.url)
-            .with_context(|| {
-                format!(
-                    "unexpected libSQL URL '{}' in runtime config file ",
-                    self.url
-                )
-            })?
-            .to_owned();
-        let factory = move || {
-            let connection = LazyLibSqlConnection::new(url.clone(), self.token.clone());
-            Ok(Arc::new(connection) as _)
-        };
-        Ok(factory)
-    }
-}
-
-// Checks an incoming url is in the shape we expect
-fn check_url(url: &str) -> anyhow::Result<&str> {
-    if url.starts_with("https://") || url.starts_with("http://") {
-        Ok(url)
-    } else {
-        Err(anyhow::anyhow!(
-            "URL does not start with 'https://' or 'http://'. Spin currently only supports talking to libSQL databases over HTTP(S)"
-        ))
     }
 }

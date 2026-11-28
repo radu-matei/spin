@@ -128,6 +128,7 @@ async fn initialize_trigger(
         None,
         reuse_config,
         OutputFormat::default(),
+        std::time::Duration::from_secs(300),
     )?;
     let mut builder = TriggerAppBuilder::<_, FactorsBuilder>::new(trigger);
     let trigger_app = builder

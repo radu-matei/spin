@@ -1,6 +1,7 @@
 LOG_LEVEL_VAR ?= RUST_LOG=spin=trace
 CERT_NAME ?= local
 SPIN_DOC_NAME ?= new-doc.md
+STATEFUL_TARGET_DIR := $(abspath $(if $(CARGO_TARGET_DIR),$(CARGO_TARGET_DIR),target))
 export PATH := target/debug:target/release:$(HOME)/.cargo/bin:$(PATH)
 
 ## overrides for Windows
@@ -73,6 +74,31 @@ test-integration: test-runtime
 .PHONY: test-integration-full
 test-integration-full: test-runtime-full
 	cargo test --release integration_tests --no-default-features --features extern-dependencies-tests --no-fail-fast -- --nocapture
+
+# Requires Unix process signals, Python 3 and wasm32-wasip2.
+# All storage and listeners are disposable.
+.PHONY: test-stateful
+ifeq ($(OS),Windows_NT)
+.PHONY: stateful-tests-unavailable
+test-integration test-integration-full: stateful-tests-unavailable
+stateful-tests-unavailable:
+	@echo "Stateful CLI tests are not run on Windows: the harness requires Unix process signals."
+
+test-stateful:
+	$(error Stateful CLI tests require Linux or macOS; Windows process handling is not supported)
+else
+test-integration test-integration-full: test-stateful
+test-stateful:
+	cargo build --locked --release --bin spin
+	cargo build --locked --release --target wasm32-wasip2 \
+		--manifest-path tests/test-components/components/Cargo.toml \
+		--target-dir "$(STATEFUL_TARGET_DIR)/stateful-fixtures" \
+		-p stateful-router -p stateful-lifecycle-probe
+	python3 tests/stateful-lifecycle.py --spin "$(STATEFUL_TARGET_DIR)/release/spin" \
+		--router "$(STATEFUL_TARGET_DIR)/stateful-fixtures/wasm32-wasip2/release/stateful_router.wasm" \
+		--probe "$(STATEFUL_TARGET_DIR)/stateful-fixtures/wasm32-wasip2/release/stateful_lifecycle_probe.wasm" \
+		--extended-probe
+endif
 
 # simple convenience for developing with TLS
 .PHONY: tls

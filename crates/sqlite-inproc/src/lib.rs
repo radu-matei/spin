@@ -1,3 +1,6 @@
+mod instance;
+pub use instance::LocalInstanceDatabases;
+
 use std::{
     path::PathBuf,
     sync::OnceLock,
@@ -47,6 +50,7 @@ impl InProcDatabaseLocation {
 pub struct InProcConnection {
     location: InProcDatabaseLocation,
     allow_attach_file: bool,
+    owner: Option<Arc<instance::Owner>>,
     connection: OnceLock<Arc<Mutex<rusqlite::Connection>>>,
 }
 
@@ -59,6 +63,7 @@ impl InProcConnection {
         Ok(Self {
             location,
             allow_attach_file,
+            owner: None,
             connection,
         })
     }
@@ -70,7 +75,17 @@ impl InProcConnection {
         // Only create the connection if we failed to get it.
         // We might do duplicate work here if there's a race, but that's fine.
         let new = self.create_connection()?;
-        Ok(self.connection.get_or_init(|| new)).cloned()
+        Ok(self.connection.get_or_init(|| {
+            if let Some(owner) = &self.owner {
+                owner.register(&new);
+            }
+            new
+        }))
+        .cloned()
+    }
+
+    async fn operation(&self) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
+        Some(self.owner.as_ref()?.operations.clone().read_owned().await)
     }
 
     fn create_connection(&self) -> Result<Arc<Mutex<rusqlite::Connection>>, sqlite::Error> {
@@ -104,9 +119,11 @@ impl Connection for InProcConnection {
         max_result_bytes: usize,
     ) -> Result<sqlite::QueryResult, sqlite::Error> {
         let connection = self.db_connection()?;
+        let operation = self.operation().await;
         let query = query.to_owned();
         // Tell the tokio runtime that we're going to block while making the query
         tokio::task::spawn_blocking(move || {
+            let _guard = operation;
             execute_query(&connection, &query, parameters, max_result_bytes)
         })
         .await
@@ -121,6 +138,7 @@ impl Connection for InProcConnection {
         max_result_bytes: usize,
     ) -> Result<QueryAsyncResult, v3::Error> {
         let connection = self.db_connection()?;
+        let operation = self.operation().await;
         let query = query.to_owned();
 
         let (cols_tx, cols_rx) = tokio::sync::oneshot::channel();
@@ -128,6 +146,7 @@ impl Connection for InProcConnection {
         let (err_tx, err_rx) = tokio::sync::oneshot::channel();
 
         let the_work = move || {
+            let _guard = operation;
             let conn = connection.lock().unwrap();
             let mut statement = match conn.prepare_cached(&query) {
                 Ok(s) => s,
@@ -188,8 +207,10 @@ impl Connection for InProcConnection {
 
     async fn execute_batch(&self, statements: &str) -> anyhow::Result<()> {
         let connection = self.db_connection()?;
+        let operation = self.operation().await;
         let statements = statements.to_owned();
         tokio::task::spawn_blocking(move || {
+            let _guard = operation;
             let conn = connection.lock().unwrap();
             conn.execute_batch(&statements)
                 .context("failed to execute batch statements")
